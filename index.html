@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Grounded Checker</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #202938; background: #f5f7fa; }
+    body { max-width: 1000px; margin: 0 auto; padding: 24px 16px 48px; }
+    h1 { margin-bottom: 4px; } p { color: #566273; }
+    .controls, .examples { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+    button { border: 1px solid #bac4d1; border-radius: 6px; background: white; padding: 8px 12px; cursor: pointer; }
+    button:hover { background: #edf2f7; } button:disabled { opacity: .55; cursor: wait; }
+    .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    label { display: block; font-weight: 650; margin: 8px 0; }
+    textarea { width: 100%; min-height: 160px; box-sizing: border-box; padding: 10px; border: 1px solid #bac4d1; border-radius: 6px; font: inherit; }
+    #status, #summary { margin: 14px 0; padding: 12px; border-radius: 6px; background: #e8edf3; }
+    #status.error { background: #fee2e2; color: #991b1b; }
+    #summary.grounded { background: #dcfce7; color: #166534; }
+    #summary.partially_grounded { background: #fef3c7; color: #854d0e; }
+    #summary.not_grounded { background: #fee2e2; color: #991b1b; }
+    table { width: 100%; border-collapse: collapse; background: white; }
+    th, td { text-align: left; vertical-align: top; padding: 10px; border: 1px solid #d7dee7; }
+    .verdict { font-weight: 700; white-space: nowrap; }
+    .supported { color: #15803d; } .partially_supported { color: #b45309; } .not_supported { color: #b91c1c; }
+    footer { margin-top: 24px; font-size: .95rem; }
+    @media (max-width: 680px) { .fields { grid-template-columns: 1fr; } table { font-size: .9rem; } th, td { padding: 7px; } }
+  </style>
+</head>
+<body>
+  <h1>Grounded Checker</h1>
+  <p>Check each answer claim against a source policy using the repository's Python checker.</p>
+  <div class="examples" id="examples" aria-label="Example cases"></div>
+  <div class="fields">
+    <div><label for="reference">Reference policy</label><textarea id="reference"></textarea></div>
+    <div><label for="answer">AI answer</label><textarea id="answer"></textarea></div>
+  </div>
+  <div class="controls"><button id="check" disabled>Check</button></div>
+  <div id="status" role="status">Loading Python…</div>
+  <div id="summary" hidden></div>
+  <div id="results"></div>
+  <footer>
+    <p><strong>Known limitations:</strong> lexical matching can miss paraphrases and mishandle modality. See <a href="README.md#known-limitations">limitations</a>.</p>
+    <p><a href="https://github.com/OWNER/REPO">View the repository</a></p>
+  </footer>
+  <script src="https://cdn.jsdelivr.net/pyodide/v0.27.7/full/pyodide.js"></script>
+  <script>
+    const referenceBox = document.querySelector('#reference');
+    const answerBox = document.querySelector('#answer');
+    const checkButton = document.querySelector('#check');
+    const statusBox = document.querySelector('#status');
+    const summaryBox = document.querySelector('#summary');
+    const resultsBox = document.querySelector('#results');
+    let pythonReady = false;
+
+    function showError(message) {
+      statusBox.textContent = message;
+      statusBox.className = 'error';
+    }
+
+    async function initialize() {
+      try {
+        const [checkerResponse, examplesResponse] = await Promise.all([
+          fetch('./grounded_checker.py'), fetch('./examples.py')
+        ]);
+        if (!checkerResponse.ok || !examplesResponse.ok) throw new Error('Could not load Python source files from this site.');
+        const [checkerSource, examplesSource] = await Promise.all([
+          checkerResponse.text(), examplesResponse.text()
+        ]);
+        const pyodide = await loadPyodide();
+        pyodide.FS.writeFile('/grounded_checker.py', checkerSource);
+        pyodide.FS.writeFile('/examples.py', examplesSource);
+        await pyodide.runPythonAsync(`
+import sys
+import json
+sys.path.insert(0, '/')
+import grounded_checker, examples
+`);
+        const exampleData = JSON.parse(await pyodide.runPythonAsync(
+          "json.dumps({'reference': examples.REFERENCE, 'cases': examples.CASES})"
+        ));
+        const cases = exampleData.cases;
+        const reference = exampleData.reference;
+        referenceBox.value = reference;
+        const labels = {
+          supported: 'Supported', unsupported: 'Not supported', mixed: 'Mixed',
+          drops_only: 'Drops “only”', contradiction: 'Contradiction', wrong_number: 'Wrong number'
+        };
+        for (const [name, label] of Object.entries(labels)) {
+          const button = document.createElement('button');
+          button.textContent = label;
+          button.addEventListener('click', () => {
+            referenceBox.value = reference;
+            answerBox.value = cases[name].answer;
+          });
+          document.querySelector('#examples').append(button);
+        }
+        window.checkWithPython = async () => {
+          pyodide.globals.set('policy_text', referenceBox.value);
+          pyodide.globals.set('answer_text', answerBox.value);
+          const output = await pyodide.runPythonAsync(`
+import json
+claims = grounded_checker.check_answer(policy_text, answer_text)
+json.dumps({'overall': grounded_checker.overall_verdict(claims), 'claims': claims})
+`);
+          return JSON.parse(output);
+        };
+        pythonReady = true;
+        checkButton.disabled = false;
+        statusBox.textContent = 'Python is ready.';
+      } catch (error) {
+        showError('Could not load the Python checker: ' + error.message);
+      }
+    }
+
+    checkButton.addEventListener('click', async () => {
+      if (!pythonReady) return;
+      try {
+        const data = await window.checkWithPython();
+        statusBox.textContent = '';
+        summaryBox.hidden = false;
+        summaryBox.className = data.overall.verdict;
+        const count = data.overall.not_supported;
+        summaryBox.textContent = data.overall.verdict === 'no_claims'
+          ? 'No claims to check'
+          : data.overall.verdict === 'grounded'
+          ? `Grounded: all ${data.overall.total} claims supported`
+          : data.overall.verdict === 'partially_grounded'
+            ? `Partially grounded: ${data.overall.partially_supported} of ${data.overall.total} claims partially supported`
+            : `Not grounded: ${count} of ${data.overall.total} claims unsupported`;
+        const table = document.createElement('table');
+        table.innerHTML = '<thead><tr><th>Claim</th><th>Verdict</th><th>Evidence</th><th>Reason</th></tr></thead>';
+        const body = document.createElement('tbody');
+        for (const item of data.claims) {
+          const row = document.createElement('tr');
+          for (const value of [item.claim, item.verdict.replaceAll('_', ' '), item.evidence || '—', item.reason]) {
+            const cell = document.createElement('td');
+            cell.textContent = value;
+            row.append(cell);
+          }
+          row.children[1].className = `verdict ${item.verdict}`;
+          body.append(row);
+        }
+        table.append(body);
+        resultsBox.replaceChildren(table);
+      } catch (error) {
+        showError('Check failed: ' + error.message);
+      }
+    });
+    initialize();
+  </script>
+</body>
+</html>
